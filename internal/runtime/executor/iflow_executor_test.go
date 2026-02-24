@@ -18,6 +18,7 @@ import (
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v6/sdk/translator"
 	log "github.com/sirupsen/logrus"
 	logtest "github.com/sirupsen/logrus/hooks/test"
+	"github.com/tidwall/gjson"
 )
 
 func TestIFlowExecutorParseSuffix(t *testing.T) {
@@ -77,6 +78,124 @@ func TestPreserveReasoningContentInMessages(t *testing.T) {
 				t.Errorf("preserveReasoningContentInMessages() = %s, want %s", got, want)
 			}
 		})
+	}
+}
+
+func TestMergeMiniMaxM25SystemMessages(t *testing.T) {
+	t.Run("merge two system messages for minimax-m2.5", func(t *testing.T) {
+		input := []byte(`{"model":"minimax-m2.5","messages":[{"role":"system","content":"sys-a"},{"role":"system","content":"sys-b"},{"role":"user","content":"hi"}]}`)
+		out := mergeMiniMaxM25SystemMessages(input)
+
+		messages := gjson.GetBytes(out, "messages")
+		if !messages.Exists() || !messages.IsArray() {
+			t.Fatalf("messages missing after merge: %s", string(out))
+		}
+		if len(messages.Array()) != 2 {
+			t.Fatalf("messages length = %d, want 2; payload=%s", len(messages.Array()), string(out))
+		}
+		if got := messages.Array()[0].Get("role").String(); got != "system" {
+			t.Fatalf("first role = %q, want system", got)
+		}
+		if got := messages.Array()[0].Get("content").String(); got != "sys-a\n\nsys-b" {
+			t.Fatalf("merged system content = %q, want %q", got, "sys-a\n\nsys-b")
+		}
+		if got := messages.Array()[1].Get("role").String(); got != "user" {
+			t.Fatalf("second role = %q, want user", got)
+		}
+	})
+
+	t.Run("passthrough for non minimax-m2.5", func(t *testing.T) {
+		input := []byte(`{"model":"glm-5","messages":[{"role":"system","content":"sys-a"},{"role":"system","content":"sys-b"},{"role":"user","content":"hi"}]}`)
+		out := mergeMiniMaxM25SystemMessages(input)
+		if string(out) != string(input) {
+			t.Fatalf("unexpected payload mutation: got=%s want=%s", string(out), string(input))
+		}
+	})
+
+	t.Run("passthrough when system content is non-string", func(t *testing.T) {
+		input := []byte(`{"model":"minimax-m2.5","messages":[{"role":"system","content":[{"type":"text","text":"sys-a"}]},{"role":"system","content":"sys-b"},{"role":"user","content":"hi"}]}`)
+		out := mergeMiniMaxM25SystemMessages(input)
+		if string(out) != string(input) {
+			t.Fatalf("unexpected payload mutation for non-string system content: got=%s want=%s", string(out), string(input))
+		}
+	})
+}
+
+func TestIFlowExecutorExecuteStream_MergesMiniMaxSystemMessages(t *testing.T) {
+	var (
+		mu           sync.Mutex
+		capturedBody []byte
+	)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/chat/completions" {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, `{"error":{"message":"unexpected path"}}`)
+			return
+		}
+
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		capturedBody = append([]byte(nil), body...)
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: "+`{"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"minimax-m2.5","choices":[{"index":0,"delta":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`+"\n\n")
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+	}))
+	defer server.Close()
+
+	executor := NewIFlowExecutor(&config.Config{})
+	auth := &cliproxyauth.Auth{
+		Provider: "iflow",
+		Attributes: map[string]string{
+			"api_key":  "test-key",
+			"base_url": server.URL,
+		},
+	}
+	req := cliproxyexecutor.Request{
+		Model: "minimax-m2.5",
+		Payload: []byte(`{
+			"model":"minimax-m2.5",
+			"stream":true,
+			"max_tokens":64,
+			"messages":[
+				{"role":"system","content":"sys-a"},
+				{"role":"system","content":"sys-b"},
+				{"role":"user","content":"hi"}
+			]
+		}`),
+	}
+	opts := cliproxyexecutor.Options{
+		SourceFormat:    sdktranslator.FromString("openai"),
+		OriginalRequest: req.Payload,
+	}
+
+	stream, err := executor.ExecuteStream(context.Background(), auth, req, opts)
+	if err != nil {
+		t.Fatalf("ExecuteStream() unexpected error: %v", err)
+	}
+	_ = collectIFlowStreamPayload(t, stream)
+
+	mu.Lock()
+	body := append([]byte(nil), capturedBody...)
+	mu.Unlock()
+	if len(body) == 0 {
+		t.Fatal("captured body is empty")
+	}
+
+	messages := gjson.GetBytes(body, "messages")
+	if !messages.Exists() || !messages.IsArray() {
+		t.Fatalf("messages missing in upstream payload: %s", string(body))
+	}
+	if len(messages.Array()) != 2 {
+		t.Fatalf("messages length = %d, want 2; payload=%s", len(messages.Array()), string(body))
+	}
+	if got := messages.Array()[0].Get("content").String(); got != "sys-a\n\nsys-b" {
+		t.Fatalf("merged system content = %q, want %q", got, "sys-a\n\nsys-b")
 	}
 }
 

@@ -124,6 +124,7 @@ func (e *IFlowExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, re
 	}
 
 	body = preserveReasoningContentInMessages(body)
+	body = mergeMiniMaxM25SystemMessages(body)
 	requestedModel := payloadRequestedModel(opts, req.Model)
 	body = applyPayloadConfigWithRoot(e.cfg, baseModel, to.String(), "", body, originalTranslated, requestedModel)
 
@@ -210,6 +211,7 @@ func (e *IFlowExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 	}
 
 	body = preserveReasoningContentInMessages(body)
+	body = mergeMiniMaxM25SystemMessages(body)
 	// Ensure tools array exists to avoid provider quirks similar to Qwen's behaviour.
 	toolsResult := gjson.GetBytes(body, "tools")
 	if toolsResult.Exists() && toolsResult.IsArray() && len(toolsResult.Array()) == 0 {
@@ -1025,4 +1027,88 @@ func preserveReasoningContentInMessages(body []byte) []byte {
 	}
 
 	return body
+}
+
+func mergeMiniMaxM25SystemMessages(body []byte) []byte {
+	model := strings.ToLower(strings.TrimSpace(gjson.GetBytes(body, "model").String()))
+	if model != "minimax-m2.5" {
+		return body
+	}
+
+	messages := gjson.GetBytes(body, "messages")
+	if !messages.Exists() || !messages.IsArray() {
+		return body
+	}
+
+	type messageEntry struct {
+		role string
+		raw  string
+	}
+
+	entries := make([]messageEntry, 0, len(messages.Array()))
+	firstSystemIdx := -1
+	systemCount := 0
+	systemContents := make([]string, 0, 2)
+	nonStringSystemContent := false
+
+	messages.ForEach(func(_, msg gjson.Result) bool {
+		role := strings.ToLower(strings.TrimSpace(msg.Get("role").String()))
+		entries = append(entries, messageEntry{role: role, raw: msg.Raw})
+		if role != "system" {
+			return true
+		}
+
+		if firstSystemIdx < 0 {
+			firstSystemIdx = len(entries) - 1
+		}
+		systemCount++
+
+		content := msg.Get("content")
+		if content.Exists() && content.Type != gjson.String {
+			nonStringSystemContent = true
+			return false
+		}
+		systemContents = append(systemContents, strings.TrimSpace(content.String()))
+		return true
+	})
+
+	if nonStringSystemContent || systemCount <= 1 || firstSystemIdx < 0 {
+		return body
+	}
+
+	nonEmptyContents := make([]string, 0, len(systemContents))
+	for _, content := range systemContents {
+		if content != "" {
+			nonEmptyContents = append(nonEmptyContents, content)
+		}
+	}
+	if len(nonEmptyContents) == 0 {
+		return body
+	}
+
+	mergedContent := strings.Join(nonEmptyContents, "\n\n")
+	mergedMessages := make([]string, 0, len(entries)-systemCount+1)
+	for idx, entry := range entries {
+		if entry.role != "system" {
+			mergedMessages = append(mergedMessages, entry.raw)
+			continue
+		}
+		if idx != firstSystemIdx {
+			continue
+		}
+
+		updated, err := sjson.Set(entry.raw, "content", mergedContent)
+		if err != nil {
+			return body
+		}
+		mergedMessages = append(mergedMessages, updated)
+	}
+
+	updatedBody, err := sjson.SetRawBytes(body, "messages", []byte("["+strings.Join(mergedMessages, ",")+"]"))
+	if err != nil {
+		return body
+	}
+
+	log.Debugf("iflow executor: merged %d system messages into one for minimax-m2.5", systemCount)
+	return updatedBody
 }
