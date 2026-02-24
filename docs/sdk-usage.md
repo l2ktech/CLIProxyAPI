@@ -161,3 +161,5 @@ _ = svc.Shutdown(ctx)
 - Hot reload: changes to `config.yaml` and `auths/` are picked up automatically.
 - Request logging can be toggled at runtime via the Management API.
 - Gemini Web features (`gemini-web.*`) are honored in the embedded server.
+- iFlow `minimax-m2.5` compatibility: this branch merges multiple `system` messages into one before forwarding, which avoids `Model not support` for OpenCode-style payloads.
+- Upgrade patch artifacts for this fix are stored at `patches/iflow-minimax-m2.5-opencode-fix-20260224.patch` and `patches/iflow-minimax-m2.5-opencode-fix-20260224.bundle`.

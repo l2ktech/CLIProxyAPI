@@ -1,0 +1,380 @@
+From d76419a7c01047656b60d5825a59b82b1ac6b21d Mon Sep 17 00:00:00 2001
+From: l2ktech <4423335221@qq.com>
+Date: Tue, 24 Feb 2026 17:52:41 +0800
+Subject: [PATCH 1/2] fix(iflow): retry unsigned request after upstream 500
+
+Retrying without signature on 500 avoids false upstream internal errors and surfaces real business failures. Also normalize iFlow business status 435 to standard 400 for OpenAI-compatible clients.
+---
+ internal/runtime/executor/iflow_executor.go   | 29 +++++++++++++------
+ .../runtime/executor/iflow_executor_test.go   | 25 ++++++++++++++++
+ 2 files changed, 45 insertions(+), 9 deletions(-)
+
+diff --git a/internal/runtime/executor/iflow_executor.go b/internal/runtime/executor/iflow_executor.go
+index 807af4f..8179c76 100644
+--- a/internal/runtime/executor/iflow_executor.go
++++ b/internal/runtime/executor/iflow_executor.go
+@@ -553,7 +553,7 @@ func (e *IFlowExecutor) executeChatCompletionsRequest(
+ 		logIFlowRejectedRequestDiagnostic(ctx, httpResp.StatusCode, firstAttempt, httpResp.Header.Clone(), "", false)
+ 		return httpResp, nil
+ 	}
+-	if httpResp.StatusCode != http.StatusNotAcceptable {
++	if !shouldRetryWithoutSignature(httpResp.StatusCode) {
+ 		return httpResp, nil
+ 	}
+ 
+@@ -570,14 +570,18 @@ func (e *IFlowExecutor) executeChatCompletionsRequest(
+ 	}
+ 	recordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone())
+ 	appendAPIResponseChunk(ctx, e.cfg, firstBody)
+-	logIFlowRejectedRequestDiagnostic(
+-		ctx,
+-		httpResp.StatusCode,
+-		firstAttempt,
+-		httpResp.Header.Clone(),
+-		summarizeErrorBody(httpResp.Header.Get("Content-Type"), firstBody),
+-		true,
+-	)
++	if httpResp.StatusCode == http.StatusNotAcceptable {
++		logIFlowRejectedRequestDiagnostic(
++			ctx,
++			httpResp.StatusCode,
++			firstAttempt,
++			httpResp.Header.Clone(),
++			summarizeErrorBody(httpResp.Header.Get("Content-Type"), firstBody),
++			true,
++		)
++	} else {
++		logWithRequestID(ctx).Debugf("iflow executor: retrying request without signature after status %d", httpResp.StatusCode)
++	}
+ 
+ 	retryResp, retryAttempt, err := send(false)
+ 	if err != nil {
+@@ -589,6 +593,10 @@ func (e *IFlowExecutor) executeChatCompletionsRequest(
+ 	return retryResp, nil
+ }
+ 
++func shouldRetryWithoutSignature(statusCode int) bool {
++	return statusCode == http.StatusNotAcceptable || statusCode == http.StatusInternalServerError
++}
++
+ func applyIFlowHeaders(r *http.Request, apiKey string, stream bool, withSignature bool, sessionID, conversationID string) {
+ 	// iFlow CLI does not set an explicit Accept header for chat/completions requests.
+ 	// The upstream decides stream format from payload.stream.
+@@ -895,6 +903,9 @@ func normalizeIFlowBusinessStatus(statusCode int, message string) int {
+ 		// iFlow business status used for rate-limiting.
+ 		return http.StatusTooManyRequests
+ 	}
++	if statusCode == 435 {
++		return http.StatusBadRequest
++	}
+ 	if statusCode >= 400 && statusCode < 600 {
+ 		return statusCode
+ 	}
+diff --git a/internal/runtime/executor/iflow_executor_test.go b/internal/runtime/executor/iflow_executor_test.go
+index b5c6314..29e07fd 100644
+--- a/internal/runtime/executor/iflow_executor_test.go
++++ b/internal/runtime/executor/iflow_executor_test.go
+@@ -277,8 +277,18 @@ func TestIFlowExecutorExecute_LogsDiagnosticOn403(t *testing.T) {
+ func TestIFlowExecutorExecute_NoDiagnosticOn500(t *testing.T) {
+ 	hook := logtest.NewLocal(log.StandardLogger())
+ 	defer hook.Reset()
++	var (
++		mu         sync.Mutex
++		attempts   int
++		signatures []string
++	)
+ 
+ 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		mu.Lock()
++		attempts++
++		signatures = append(signatures, r.Header.Get("x-iflow-signature"))
++		mu.Unlock()
++
+ 		if r.URL.Path != "/chat/completions" {
+ 			w.WriteHeader(http.StatusNotFound)
+ 			_, _ = io.WriteString(w, `{"error":{"message":"unexpected path"}}`)
+@@ -311,6 +321,21 @@ func TestIFlowExecutorExecute_NoDiagnosticOn500(t *testing.T) {
+ 		t.Fatal("Execute() expected error, got nil")
+ 	}
+ 
++	mu.Lock()
++	if attempts != 2 {
++		mu.Unlock()
++		t.Fatalf("attempts = %d, want 2", attempts)
++	}
++	if signatures[0] == "" {
++		mu.Unlock()
++		t.Fatalf("first attempt should include x-iflow-signature")
++	}
++	if signatures[1] != "" {
++		mu.Unlock()
++		t.Fatalf("second attempt should not include x-iflow-signature, got %q", signatures[1])
++	}
++	mu.Unlock()
++
+ 	for _, entry := range hook.AllEntries() {
+ 		if entry.Message == "iflow executor: upstream rejected request" {
+ 			t.Fatalf("unexpected diagnostic warning log on 500: %#v", entry.Data)
+-- 
+2.39.5 (Apple Git-154)
+
+
+From 1e1c19d34319e83f7791c954f78cf9caf05e4ec3 Mon Sep 17 00:00:00 2001
+From: l2ktech <4423335221@qq.com>
+Date: Tue, 24 Feb 2026 17:56:57 +0800
+Subject: [PATCH 2/2] fix(iflow): merge system prompts for minimax-m2.5
+
+iFlow rejects minimax-m2.5 requests when OpenCode sends multiple system messages. Merge them into one system message before forwarding so OpenCode streaming/tool payloads remain compatible without changing model selection.
+---
+ internal/runtime/executor/iflow_executor.go   |  86 +++++++++++++
+ .../runtime/executor/iflow_executor_test.go   | 119 ++++++++++++++++++
+ 2 files changed, 205 insertions(+)
+
+diff --git a/internal/runtime/executor/iflow_executor.go b/internal/runtime/executor/iflow_executor.go
+index 8179c76..d449071 100644
+--- a/internal/runtime/executor/iflow_executor.go
++++ b/internal/runtime/executor/iflow_executor.go
+@@ -124,6 +124,7 @@ func (e *IFlowExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, re
+ 	}
+ 
+ 	body = preserveReasoningContentInMessages(body)
++	body = mergeMiniMaxM25SystemMessages(body)
+ 	requestedModel := payloadRequestedModel(opts, req.Model)
+ 	body = applyPayloadConfigWithRoot(e.cfg, baseModel, to.String(), "", body, originalTranslated, requestedModel)
+ 
+@@ -210,6 +211,7 @@ func (e *IFlowExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
+ 	}
+ 
+ 	body = preserveReasoningContentInMessages(body)
++	body = mergeMiniMaxM25SystemMessages(body)
+ 	// Ensure tools array exists to avoid provider quirks similar to Qwen's behaviour.
+ 	toolsResult := gjson.GetBytes(body, "tools")
+ 	if toolsResult.Exists() && toolsResult.IsArray() && len(toolsResult.Array()) == 0 {
+@@ -1026,3 +1028,87 @@ func preserveReasoningContentInMessages(body []byte) []byte {
+ 
+ 	return body
+ }
++
++func mergeMiniMaxM25SystemMessages(body []byte) []byte {
++	model := strings.ToLower(strings.TrimSpace(gjson.GetBytes(body, "model").String()))
++	if model != "minimax-m2.5" {
++		return body
++	}
++
++	messages := gjson.GetBytes(body, "messages")
++	if !messages.Exists() || !messages.IsArray() {
++		return body
++	}
++
++	type messageEntry struct {
++		role string
++		raw  string
++	}
++
++	entries := make([]messageEntry, 0, len(messages.Array()))
++	firstSystemIdx := -1
++	systemCount := 0
++	systemContents := make([]string, 0, 2)
++	nonStringSystemContent := false
++
++	messages.ForEach(func(_, msg gjson.Result) bool {
++		role := strings.ToLower(strings.TrimSpace(msg.Get("role").String()))
++		entries = append(entries, messageEntry{role: role, raw: msg.Raw})
++		if role != "system" {
++			return true
++		}
++
++		if firstSystemIdx < 0 {
++			firstSystemIdx = len(entries) - 1
++		}
++		systemCount++
++
++		content := msg.Get("content")
++		if content.Exists() && content.Type != gjson.String {
++			nonStringSystemContent = true
++			return false
++		}
++		systemContents = append(systemContents, strings.TrimSpace(content.String()))
++		return true
++	})
++
++	if nonStringSystemContent || systemCount <= 1 || firstSystemIdx < 0 {
++		return body
++	}
++
++	nonEmptyContents := make([]string, 0, len(systemContents))
++	for _, content := range systemContents {
++		if content != "" {
++			nonEmptyContents = append(nonEmptyContents, content)
++		}
++	}
++	if len(nonEmptyContents) == 0 {
++		return body
++	}
++
++	mergedContent := strings.Join(nonEmptyContents, "\n\n")
++	mergedMessages := make([]string, 0, len(entries)-systemCount+1)
++	for idx, entry := range entries {
++		if entry.role != "system" {
++			mergedMessages = append(mergedMessages, entry.raw)
++			continue
++		}
++		if idx != firstSystemIdx {
++			continue
++		}
++
++		updated, err := sjson.Set(entry.raw, "content", mergedContent)
++		if err != nil {
++			return body
++		}
++		mergedMessages = append(mergedMessages, updated)
++	}
++
++	updatedBody, err := sjson.SetRawBytes(body, "messages", []byte("["+strings.Join(mergedMessages, ",")+"]"))
++	if err != nil {
++		return body
++	}
++
++	log.Debugf("iflow executor: merged %d system messages into one for minimax-m2.5", systemCount)
++	return updatedBody
++}
+diff --git a/internal/runtime/executor/iflow_executor_test.go b/internal/runtime/executor/iflow_executor_test.go
+index 29e07fd..3868867 100644
+--- a/internal/runtime/executor/iflow_executor_test.go
++++ b/internal/runtime/executor/iflow_executor_test.go
+@@ -18,6 +18,7 @@ import (
+ 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v6/sdk/translator"
+ 	log "github.com/sirupsen/logrus"
+ 	logtest "github.com/sirupsen/logrus/hooks/test"
++	"github.com/tidwall/gjson"
+ )
+ 
+ func TestIFlowExecutorParseSuffix(t *testing.T) {
+@@ -80,6 +81,124 @@ func TestPreserveReasoningContentInMessages(t *testing.T) {
+ 	}
+ }
+ 
++func TestMergeMiniMaxM25SystemMessages(t *testing.T) {
++	t.Run("merge two system messages for minimax-m2.5", func(t *testing.T) {
++		input := []byte(`{"model":"minimax-m2.5","messages":[{"role":"system","content":"sys-a"},{"role":"system","content":"sys-b"},{"role":"user","content":"hi"}]}`)
++		out := mergeMiniMaxM25SystemMessages(input)
++
++		messages := gjson.GetBytes(out, "messages")
++		if !messages.Exists() || !messages.IsArray() {
++			t.Fatalf("messages missing after merge: %s", string(out))
++		}
++		if len(messages.Array()) != 2 {
++			t.Fatalf("messages length = %d, want 2; payload=%s", len(messages.Array()), string(out))
++		}
++		if got := messages.Array()[0].Get("role").String(); got != "system" {
++			t.Fatalf("first role = %q, want system", got)
++		}
++		if got := messages.Array()[0].Get("content").String(); got != "sys-a\n\nsys-b" {
++			t.Fatalf("merged system content = %q, want %q", got, "sys-a\n\nsys-b")
++		}
++		if got := messages.Array()[1].Get("role").String(); got != "user" {
++			t.Fatalf("second role = %q, want user", got)
++		}
++	})
++
++	t.Run("passthrough for non minimax-m2.5", func(t *testing.T) {
++		input := []byte(`{"model":"glm-5","messages":[{"role":"system","content":"sys-a"},{"role":"system","content":"sys-b"},{"role":"user","content":"hi"}]}`)
++		out := mergeMiniMaxM25SystemMessages(input)
++		if string(out) != string(input) {
++			t.Fatalf("unexpected payload mutation: got=%s want=%s", string(out), string(input))
++		}
++	})
++
++	t.Run("passthrough when system content is non-string", func(t *testing.T) {
++		input := []byte(`{"model":"minimax-m2.5","messages":[{"role":"system","content":[{"type":"text","text":"sys-a"}]},{"role":"system","content":"sys-b"},{"role":"user","content":"hi"}]}`)
++		out := mergeMiniMaxM25SystemMessages(input)
++		if string(out) != string(input) {
++			t.Fatalf("unexpected payload mutation for non-string system content: got=%s want=%s", string(out), string(input))
++		}
++	})
++}
++
++func TestIFlowExecutorExecuteStream_MergesMiniMaxSystemMessages(t *testing.T) {
++	var (
++		mu           sync.Mutex
++		capturedBody []byte
++	)
++
++	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		if r.URL.Path != "/chat/completions" {
++			w.WriteHeader(http.StatusNotFound)
++			_, _ = io.WriteString(w, `{"error":{"message":"unexpected path"}}`)
++			return
++		}
++
++		body, _ := io.ReadAll(r.Body)
++		mu.Lock()
++		capturedBody = append([]byte(nil), body...)
++		mu.Unlock()
++
++		w.Header().Set("Content-Type", "text/event-stream")
++		_, _ = io.WriteString(w, "data: "+`{"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"minimax-m2.5","choices":[{"index":0,"delta":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`+"\n\n")
++		_, _ = io.WriteString(w, "data: [DONE]\n\n")
++		if flusher, ok := w.(http.Flusher); ok {
++			flusher.Flush()
++		}
++	}))
++	defer server.Close()
++
++	executor := NewIFlowExecutor(&config.Config{})
++	auth := &cliproxyauth.Auth{
++		Provider: "iflow",
++		Attributes: map[string]string{
++			"api_key":  "test-key",
++			"base_url": server.URL,
++		},
++	}
++	req := cliproxyexecutor.Request{
++		Model: "minimax-m2.5",
++		Payload: []byte(`{
++			"model":"minimax-m2.5",
++			"stream":true,
++			"max_tokens":64,
++			"messages":[
++				{"role":"system","content":"sys-a"},
++				{"role":"system","content":"sys-b"},
++				{"role":"user","content":"hi"}
++			]
++		}`),
++	}
++	opts := cliproxyexecutor.Options{
++		SourceFormat:    sdktranslator.FromString("openai"),
++		OriginalRequest: req.Payload,
++	}
++
++	stream, err := executor.ExecuteStream(context.Background(), auth, req, opts)
++	if err != nil {
++		t.Fatalf("ExecuteStream() unexpected error: %v", err)
++	}
++	_ = collectIFlowStreamPayload(t, stream)
++
++	mu.Lock()
++	body := append([]byte(nil), capturedBody...)
++	mu.Unlock()
++	if len(body) == 0 {
++		t.Fatal("captured body is empty")
++	}
++
++	messages := gjson.GetBytes(body, "messages")
++	if !messages.Exists() || !messages.IsArray() {
++		t.Fatalf("messages missing in upstream payload: %s", string(body))
++	}
++	if len(messages.Array()) != 2 {
++		t.Fatalf("messages length = %d, want 2; payload=%s", len(messages.Array()), string(body))
++	}
++	if got := messages.Array()[0].Get("content").String(); got != "sys-a\n\nsys-b" {
++		t.Fatalf("merged system content = %q, want %q", got, "sys-a\n\nsys-b")
++	}
++}
++
+ func TestIFlowExecutorExecute_RetryWithoutSignatureOn406(t *testing.T) {
+ 	var (
+ 		mu                         sync.Mutex
+-- 
+2.39.5 (Apple Git-154)
+

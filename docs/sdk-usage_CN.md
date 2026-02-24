@@ -161,4 +161,5 @@ _ = svc.Shutdown(ctx)
 - 热更新：`config.yaml` 与 `auths/` 变化会被自动侦测并应用。
 - 请求日志可通过管理 API 在运行时开关。
 - `gemini-web.*` 相关配置在内嵌服务器中会被遵循。
-
+- iFlow `minimax-m2.5` 兼容说明：当前分支会在转发前将多条 `system` message 合并为一条，避免 OpenCode 常见请求形态触发 `Model not support`。
+- 该修复的升级补丁保存在 `patches/iflow-minimax-m2.5-opencode-fix-20260224.patch` 与 `patches/iflow-minimax-m2.5-opencode-fix-20260224.bundle`。

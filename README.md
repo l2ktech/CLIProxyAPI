@@ -56,6 +56,14 @@ Get 10% OFF GLM CODING PLAN：https://z.ai/subscribe?ic=8JVLJQFSKB
 - OpenAI-compatible upstream providers via config (e.g., OpenRouter)
 - Reusable Go SDK for embedding the proxy (see `docs/sdk-usage.md`)
 
+## iFlow MiniMax M2.5 Compatibility (OpenCode)
+
+- We fixed an iFlow compatibility edge case where `minimax-m2.5` could return `Model not support` for OpenCode-style payloads with multiple `system` messages.
+- The proxy now merges multiple `system` messages into one before forwarding, only for `minimax-m2.5`, so normal model routing remains unchanged.
+- We also keep the iFlow resilience fixes: retry unsigned request after upstream `500` and normalize business status `435` to HTTP `400`.
+- Reusable upgrade artifacts are preserved in `patches/iflow-minimax-m2.5-opencode-fix-20260224.patch` and `patches/iflow-minimax-m2.5-opencode-fix-20260224.bundle`.
+- Main fix commits: `d76419a`, `1e1c19d`.
+
 ## Getting Started
 
 CLIProxyAPI Guides: [https://help.router-for.me/](https://help.router-for.me/)

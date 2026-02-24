@@ -128,4 +128,4 @@ cliproxy.GlobalModelRegistry().RegisterClient(authID, "myprov", models)
 - 启用请求日志：管理 API GET/PUT `/v0/management/request-log`
 - 切换调试日志：管理 API GET/PUT `/v0/management/debug`
 - 热更新：`config.yaml` 与 `auths/` 变化会自动被侦测并应用
-
+- iFlow + `minimax-m2.5`：若客户端会发送多条 `system` message（OpenCode 常见），请保留当前分支中的合并补丁，以避免上游返回 `Model not support`。

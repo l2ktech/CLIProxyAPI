@@ -56,6 +56,14 @@ GLM CODING PLAN 是专为AI编码打造的订阅套餐，每月最低仅需20元
 - 通过配置接入上游 OpenAI 兼容提供商（例如 OpenRouter）
 - 可复用的 Go SDK（见 `docs/sdk-usage_CN.md`）
 
+## iFlow MiniMax M2.5（OpenCode）兼容说明
+
+- 已修复 iFlow 在 `minimax-m2.5` 场景下对 OpenCode 常见请求形态（多条 `system` message）返回 `Model not support` 的问题。
+- 代理会在转发前自动合并多条 `system` message，仅对 `minimax-m2.5` 生效，不改变其他模型路由行为。
+- 同时保留 iFlow 稳定性修复：上游 `500` 后无签名重试，以及业务状态码 `435` 规范化为 HTTP `400`。
+- 升级复用补丁已保留：`patches/iflow-minimax-m2.5-opencode-fix-20260224.patch`、`patches/iflow-minimax-m2.5-opencode-fix-20260224.bundle`。
+- 关键提交：`d76419a`、`1e1c19d`。
+
 ## 新手入门
 
 CLIProxyAPI 用户手册： [https://help.router-for.me/](https://help.router-for.me/cn/)
