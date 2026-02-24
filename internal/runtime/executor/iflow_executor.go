@@ -553,7 +553,7 @@ func (e *IFlowExecutor) executeChatCompletionsRequest(
 		logIFlowRejectedRequestDiagnostic(ctx, httpResp.StatusCode, firstAttempt, httpResp.Header.Clone(), "", false)
 		return httpResp, nil
 	}
-	if httpResp.StatusCode != http.StatusNotAcceptable {
+	if !shouldRetryWithoutSignature(httpResp.StatusCode) {
 		return httpResp, nil
 	}
 
@@ -570,14 +570,18 @@ func (e *IFlowExecutor) executeChatCompletionsRequest(
 	}
 	recordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone())
 	appendAPIResponseChunk(ctx, e.cfg, firstBody)
-	logIFlowRejectedRequestDiagnostic(
-		ctx,
-		httpResp.StatusCode,
-		firstAttempt,
-		httpResp.Header.Clone(),
-		summarizeErrorBody(httpResp.Header.Get("Content-Type"), firstBody),
-		true,
-	)
+	if httpResp.StatusCode == http.StatusNotAcceptable {
+		logIFlowRejectedRequestDiagnostic(
+			ctx,
+			httpResp.StatusCode,
+			firstAttempt,
+			httpResp.Header.Clone(),
+			summarizeErrorBody(httpResp.Header.Get("Content-Type"), firstBody),
+			true,
+		)
+	} else {
+		logWithRequestID(ctx).Debugf("iflow executor: retrying request without signature after status %d", httpResp.StatusCode)
+	}
 
 	retryResp, retryAttempt, err := send(false)
 	if err != nil {
@@ -587,6 +591,10 @@ func (e *IFlowExecutor) executeChatCompletionsRequest(
 		logIFlowRejectedRequestDiagnostic(ctx, retryResp.StatusCode, retryAttempt, retryResp.Header.Clone(), "", false)
 	}
 	return retryResp, nil
+}
+
+func shouldRetryWithoutSignature(statusCode int) bool {
+	return statusCode == http.StatusNotAcceptable || statusCode == http.StatusInternalServerError
 }
 
 func applyIFlowHeaders(r *http.Request, apiKey string, stream bool, withSignature bool, sessionID, conversationID string) {
@@ -894,6 +902,9 @@ func normalizeIFlowBusinessStatus(statusCode int, message string) int {
 	if statusCode == 449 {
 		// iFlow business status used for rate-limiting.
 		return http.StatusTooManyRequests
+	}
+	if statusCode == 435 {
+		return http.StatusBadRequest
 	}
 	if statusCode >= 400 && statusCode < 600 {
 		return statusCode

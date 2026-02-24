@@ -277,8 +277,18 @@ func TestIFlowExecutorExecute_LogsDiagnosticOn403(t *testing.T) {
 func TestIFlowExecutorExecute_NoDiagnosticOn500(t *testing.T) {
 	hook := logtest.NewLocal(log.StandardLogger())
 	defer hook.Reset()
+	var (
+		mu         sync.Mutex
+		attempts   int
+		signatures []string
+	)
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		attempts++
+		signatures = append(signatures, r.Header.Get("x-iflow-signature"))
+		mu.Unlock()
+
 		if r.URL.Path != "/chat/completions" {
 			w.WriteHeader(http.StatusNotFound)
 			_, _ = io.WriteString(w, `{"error":{"message":"unexpected path"}}`)
@@ -310,6 +320,21 @@ func TestIFlowExecutorExecute_NoDiagnosticOn500(t *testing.T) {
 	if err == nil {
 		t.Fatal("Execute() expected error, got nil")
 	}
+
+	mu.Lock()
+	if attempts != 2 {
+		mu.Unlock()
+		t.Fatalf("attempts = %d, want 2", attempts)
+	}
+	if signatures[0] == "" {
+		mu.Unlock()
+		t.Fatalf("first attempt should include x-iflow-signature")
+	}
+	if signatures[1] != "" {
+		mu.Unlock()
+		t.Fatalf("second attempt should not include x-iflow-signature, got %q", signatures[1])
+	}
+	mu.Unlock()
 
 	for _, entry := range hook.AllEntries() {
 		if entry.Message == "iflow executor: upstream rejected request" {
