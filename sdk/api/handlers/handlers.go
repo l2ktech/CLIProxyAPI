@@ -53,6 +53,11 @@ type ErrorDetail struct {
 
 const idempotencyKeyMetadataKey = "idempotency_key"
 
+// streamTTFTTimeoutHeader is reserved for trusted request-interceptor plugins.
+// The host removes any client-supplied value before plugins run and consumes the
+// plugin-provided value before invoking an upstream executor.
+const streamTTFTTimeoutHeader = "X-CLIProxyAPI-Internal-Stream-TTFT-Timeout-Ms"
+
 const (
 	defaultStreamingKeepAliveSeconds = 0
 	defaultStreamingBootstrapRetries = 0
@@ -1161,6 +1166,9 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 	}
 	opts.Metadata = reqMeta
 	req, opts = h.applyRequestInterceptorsBeforeAuth(ctx, entryProtocol, originalRequestedModel, req, opts, execOptions.SkipInterceptorPluginID)
+	if ttftTimeout := consumeStreamTTFTTimeout(opts.Headers); ttftTimeout > 0 {
+		return h.executeStreamWithTTFTWatchdog(ctx, providers, req, opts, responseProtocol, normalizedModel, originalRequestedModel, ttftTimeout, execOptions)
+	}
 	streamResult, err := h.AuthManager.ExecuteStream(ctx, providers, req, opts)
 	if err != nil {
 		err = enrichAuthSelectionError(err, providers, normalizedModel)
@@ -2048,7 +2056,15 @@ func interceptStreamChunk(ctx context.Context, host PluginInterceptorHost, req p
 func (h *BaseAPIHandler) applyRequestInterceptorsBeforeAuth(ctx context.Context, handlerType, requestedModel string, req coreexecutor.Request, opts coreexecutor.Options, skipPluginID string) (coreexecutor.Request, coreexecutor.Options) {
 	host := h.interceptorHost()
 	if host == nil {
+		if opts.Headers != nil {
+			opts.Headers.Del(streamTTFTTimeoutHeader)
+		}
 		return req, opts
+	}
+	// Never trust a client-supplied internal control header. A trusted plugin may
+	// add it back in the interceptor response below.
+	if opts.Headers != nil {
+		opts.Headers.Del(streamTTFTTimeoutHeader)
 	}
 	resp := interceptRequestBeforeAuth(ctx, host, pluginapi.RequestInterceptRequest{
 		SourceFormat:   handlerType,
